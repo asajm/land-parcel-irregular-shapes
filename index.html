@@ -1,0 +1,424 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>1m Grid Map & Counter (Rotate + Aligned Grid + Measure + Multi-Layers)</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <!-- MapLibre GL -->
+  <link href="https://unpkg.com/maplibre-gl@3.6.1/dist/maplibre-gl.css" rel="stylesheet"/>
+  <script src="https://unpkg.com/maplibre-gl@3.6.1/dist/maplibre-gl.js"></script>
+
+  <!-- Mapbox GL Draw (works with MapLibre) -->
+  <link href="https://unpkg.com/@mapbox/mapbox-gl-draw@1.4.3/dist/mapbox-gl-draw.css" rel="stylesheet"/>
+  <script src="https://unpkg.com/@mapbox/mapbox-gl-draw@1.4.3/dist/mapbox-gl-draw.js"></script>
+
+  <!-- Turf.js -->
+  <script src="https://unpkg.com/@turf/turf@6.5.0/turf.min.js"></script>
+
+  <style>
+    html, body { height: 100%; margin: 0; }
+    #map { height: calc(100% - 196px); }
+    .toolbar {
+      display: grid; grid-template-columns: 1fr; gap: 8px; padding: 10px;
+      background: #0f172a; color: #e2e8f0;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      box-shadow: 0 2px 10px rgba(0,0,0,.15);
+    }
+    .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center }
+    button, select, input[type="range"] {
+      padding: 8px 10px; border-radius: 10px; border: 1px solid #334155;
+      background: #111827; color: #e5e7eb; cursor: pointer;
+    }
+    button:hover { background: #0b1220 }
+    .pill { background:#111827; border:1px solid #334155; padding:6px 10px; border-radius:999px; font-size:13px }
+    .stat { font-weight:600; color:#a7f3d0 }
+    .warn { color:#fde68a }
+    .legend { display:flex; gap:10px; align-items:center; font-size:13px }
+    .legend span { display:inline-flex; align-items:center; gap:6px }
+    .swatch { width:14px; height:14px; border-radius:3px; display:inline-block; border:1px solid #0005 }
+    .right { margin-left:auto }
+    .range-wrap { display:flex; align-items:center; gap:8px }
+    .range-wrap input[type="range"] { width:220px; }
+    .mini { font-size: 12px; opacity: .85 }
+  </style>
+</head>
+<body>
+  <div class="toolbar">
+    <div class="row">
+      <button id="btnSnapshot">📸 Snapshot</button>
+      <button id="btnGridView">🟦 Grid in View (1 m)</button>
+      <button id="btnGridPoly">🟩 Grid in Polygon (1 m)</button>
+      <button id="btnFastCount">⚡ Fast Count (no draw)</button>
+      <button id="btnClearGrid">🧹 Clear Grid</button>
+      <button id="btnClearShapes">🧽 Clear Shapes</button>
+      <span class="pill">Cells if whole view: <span id="approxCells" class="stat">0</span></span>
+      <span class="pill">Inside polygon: <span id="insideCount" class="stat">0</span></span>
+      <span class="pill warn">Render cap: 50,000 cells</span>
+
+      <select id="basemap" class="right" title="Basemap">
+        <option value="google" selected>Google Satellite (XYZ)</option>
+        <option value="maptiler">MapTiler Satellite</option>
+        <option value="esri">Esri World Imagery</option>
+        <option value="osm">OpenStreetMap</option>
+      </select>
+    </div>
+
+    <div class="row">
+      <button id="btnStartPoly">🔺 Start Polygon</button>
+      <button id="btnEditMode">✏️ Edit/Select</button>
+      <button id="btnDeleteSelected">🗑️ Delete Selected</button>
+
+      <div class="range-wrap">
+        <label for="bearing">🧭 Bearing</label>
+        <input id="bearing" type="range" min="-180" max="180" value="0" step="1"/>
+        <span id="bearingVal" class="mini">0°</span>
+        <button id="resetNorth">Reset North</button>
+      </div>
+      <div class="range-wrap">
+        <label for="pitch">⛰️ Pitch</label>
+        <input id="pitch" type="range" min="0" max="60" value="0" step="1"/>
+        <span id="pitchVal" class="mini">0°</span>
+        <button id="resetPitch">Reset Pitch</button>
+      </div>
+      <span class="mini">Tip: Right-click + drag to rotate, Shift + drag to pitch. Double-click to finish polygon.</span>
+    </div>
+
+    <div class="row">
+      <button id="btnMeasure">📏 Measure</button>
+      <button id="btnClearMeasure">🧽 Clear Measure</button>
+      <span id="measureReadout" class="pill">Distance: <span id="measureVal" class="stat">0 m</span></span>
+    </div>
+
+    <div class="row">
+      <label for="layerSelect">🗂 Active Layer</label>
+      <select id="layerSelect" title="Active drawing layer"></select>
+      <button id="btnAddLayer">➕ Add Layer</button>
+      <button id="btnDeleteLayer">➖ Delete Layer</button>
+      <span class="mini">Polygons are tagged with their layer and colored automatically.</span>
+    </div>
+
+    <div class="row legend" id="layerLegend"></div>
+  </div>
+
+  <div id="map"></div>
+
+  <script>
+    const MAPTILER_KEY = "PFCF0y92zeqLzjSfDvyQ";
+    const DEFAULT_CENTER = [41.0443889, 20.4990833];
+    const DEFAULT_ZOOM = 18;
+
+    const LAYER_COLORS = ['#22d3ee','#f43f5e','#a78bfa','#10b981','#f59e0b','#f97316','#84cc16','#06b6d4'];
+    let layers = [
+      { id:'Layer 1', color: LAYER_COLORS[0] },
+      { id:'Layer 2', color: LAYER_COLORS[1] },
+    ];
+    let activeLayerId = layers[0].id;
+
+    function populateLayerUI() {
+      const sel = document.getElementById('layerSelect');
+      sel.innerHTML = '';
+      for (const L of layers) {
+        const opt = document.createElement('option');
+        opt.value = L.id; opt.textContent = L.id;
+        if (L.id === activeLayerId) opt.selected = true;
+        sel.appendChild(opt);
+      }
+      const leg = document.getElementById('layerLegend');
+      leg.innerHTML = '';
+      for (const L of layers) {
+        const span = document.createElement('span');
+        span.innerHTML = `<i class="swatch" style="background:${L.color}"></i> ${L.id}`;
+        leg.appendChild(span);
+      }
+    }
+
+    function nextLayerColor(idx) { return LAYER_COLORS[idx % LAYER_COLORS.length]; }
+
+    function styleForSource(sourceName) {
+      const sources = {
+        google: { type:'raster', tiles:[
+          'https://mt0.google.com/vt/lyrs=s&x={x}&y={y}&z={z}',
+          'https://mt1.google.com/vt/lyrs=s&x={x}&y={y}&z={z}',
+          'https://mt2.google.com/vt/lyrs=s&x={x}&y={y}&z={z}',
+          'https://mt3.google.com/vt/lyrs=s&x={x}&y={y}&z={z}',
+        ], tileSize:256, attribution:'© Google' },
+        maptiler: { type:'raster', tiles:[`https://api.maptiler.com/tiles/satellite/{z}/{x}/{y}.jpg?key=${MAPTILER_KEY}`], tileSize:512, attribution:'© MapTiler' },
+        esri: { type:'raster', tiles:['https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'], tileSize:256, attribution:'Tiles © Esri' },
+        osm: { type:'raster', tiles:[
+          'https://a.tile.openstreetmap.org/{z}/{x}/{y}.png',
+          'https://b.tile.openstreetmap.org/{z}/{x}/{y}.png',
+          'https://c.tile.openstreetmap.org/{z}/{x}/{y}.png'
+        ], tileSize:256, attribution:'© OpenStreetMap contributors' }
+      };
+      const src = sources[sourceName] || sources.google;
+
+      return {
+        version: 8,
+        glyphs: 'https://demotiles.maplibre.org/font/{fontstack}/{range}.pbf',
+        sources: {
+          base: src,
+          gridInside:  { type:'geojson', data:{ type:'FeatureCollection', features:[] } },
+          gridEdge:    { type:'geojson', data:{ type:'FeatureCollection', features:[] } },
+          gridOutside: { type:'geojson', data:{ type:'FeatureCollection', features:[] } },
+          userPoly:    { type:'geojson', data:{ type:'FeatureCollection', features:[] } },
+          measureLine: { type:'geojson', data:{ type:'FeatureCollection', features:[] } },
+          measurePts:  { type:'geojson', data:{ type:'FeatureCollection', features:[] } }
+        },
+        layers: [
+          { id:'base', type:'raster', source:'base', paint:{ 'raster-opacity': 1 } },
+          { id:'grid-outside', type:'fill', source:'gridOutside', paint:{ 'fill-color':'#ef4444','fill-opacity':0.4,'fill-outline-color':'#111827'} },
+          { id:'grid-edge', type:'fill', source:'gridEdge', paint:{ 'fill-color':'#f59e0b','fill-opacity':0.4,'fill-outline-color':'#111827'} },
+          { id:'grid-inside', type:'fill', source:'gridInside', paint:{ 'fill-color':'#10b981','fill-opacity':0.4,'fill-outline-color':'#111827'} },
+          { id:'user-poly', type:'line', source:'userPoly', paint:{ 'line-color':'#22d3ee','line-width':2 } },
+          { id:'measure-line', type:'line', source:'measureLine', layout:{ 'line-cap':'round','line-join':'round' }, paint:{ 'line-color':'#38bdf8','line-width':3 } },
+          { id:'measure-points', type:'circle', source:'measurePts', paint:{ 'circle-radius':4, 'circle-color':'#38bdf8', 'circle-stroke-color':'#fff', 'circle-stroke-width':1.5 } }
+        ]
+      };
+    }
+
+    const map = new maplibregl.Map({
+      container: 'map',
+      center: DEFAULT_CENTER,
+      zoom: DEFAULT_ZOOM,
+      bearing: 0,
+      pitch: 0,
+      maxZoom: 22,
+      style: styleForSource('google')
+    });
+    map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'top-right');
+
+    function buildDrawStyles() {
+      const cases = [];
+      for (const L of layers) { cases.push(['==',['get','layer'], L.id], L.color); }
+      const colorExpr = ['case', ...cases, '#22d3ee'];
+      return [
+        { id:'gl-draw-polygon-fill', type:'fill', filter:['all',['==','$type','Polygon'],['!=','mode','static']], paint:{ 'fill-color': colorExpr, 'fill-opacity':0.20 } },
+        { id:'gl-draw-polygon-stroke-active', type:'line', filter:['all',['==','$type','Polygon'],['!=','mode','static']], paint:{ 'line-color': colorExpr, 'line-width':2 } },
+        { id:'gl-draw-polygon-and-line-vertex-halo-active', type:'circle', filter:['all',['==','meta','vertex'],['==','$type','Point'],['!=','mode','static']], paint:{ 'circle-radius':6, 'circle-color':'#fff' } },
+        { id:'gl-draw-polygon-and-line-vertex-active', type:'circle', filter:['all',['==','meta','vertex'],['==','$type','Point'],['!=','mode','static']], paint:{ 'circle-radius':4, 'circle-color': colorExpr } },
+        { id:'gl-draw-polygon-fill-static', type:'fill', filter:['all',['==','$type','Polygon'],['==','mode','static']], paint:{ 'fill-color': colorExpr, 'fill-opacity':0.12 } },
+        { id:'gl-draw-polygon-stroke-static', type:'line', filter:['all',['==','$type','Polygon'],['==','mode','static']], paint:{ 'line-color': colorExpr, 'line-width':2 } },
+      ];
+    }
+
+    let Draw = new MapboxDraw({
+      displayControlsDefault: false,
+      controls: { polygon: true, trash: true },
+      defaultMode: 'simple_select',
+      styles: buildDrawStyles()
+    });
+    map.addControl(Draw, 'top-right');
+
+    function rebuildDrawStylesKeepingFeatures() {
+      const fc = Draw.getAll();
+      map.removeControl(Draw);
+      Draw = new MapboxDraw({
+        displayControlsDefault: false,
+        controls: { polygon: true, trash: true },
+        defaultMode: 'simple_select',
+        styles: buildDrawStyles()
+      });
+      map.addControl(Draw, 'top-right');
+      if (fc && fc.features.length) fc.features.forEach(f => Draw.add(f));
+    }
+
+    map.on('draw.create', (e) => {
+      e.features.forEach(f => { Draw.setFeatureProperty(f.id, 'layer', activeLayerId); });
+      publishUserPolygon();
+    });
+    map.on('draw.update', publishUserPolygon);
+    map.on('draw.delete', publishUserPolygon);
+    map.on('draw.selectionchange', publishUserPolygon);
+
+    document.getElementById('btnStartPoly').onclick = () => Draw.changeMode('draw_polygon');
+    document.getElementById('btnEditMode').onclick  = () => Draw.changeMode('simple_select');
+    document.getElementById('btnDeleteSelected').onclick = () => {
+      const sel = Draw.getSelectedIds(); if (sel.length) Draw.delete(sel); publishUserPolygon();
+    };
+
+    // Bearing/pitch controls
+    const bearingInput = document.getElementById('bearing');
+    const bearingVal   = document.getElementById('bearingVal');
+    const pitchInput   = document.getElementById('pitch');
+    const pitchVal     = document.getElementById('pitchVal');
+    const resetNorth   = document.getElementById('resetNorth');
+    const resetPitch   = document.getElementById('resetPitch');
+    const basemapSel   = document.getElementById('basemap'); /* <-- declared once here */
+
+    resetNorth.onclick = () => map.rotateTo(0, { duration: 200 });
+    resetPitch.onclick = () => map.easeTo({ pitch: 0, duration: 200 });
+
+    bearingInput.addEventListener('input', () => { const b = parseFloat(bearingInput.value); map.rotateTo(b, { duration: 0 }); bearingVal.textContent = `${b}°`; });
+    pitchInput.addEventListener('input', () => { const p = parseFloat(pitchInput.value); map.easeTo({ pitch: p, duration: 0 }); pitchVal.textContent = `${p}°`; });
+    map.on('rotate', () => { const b = Math.round(map.getBearing()); bearingInput.value = b; bearingVal.textContent = `${b}°`; });
+    map.on('pitch', () => { const p = Math.round(map.getPitch()); pitchInput.value = p; pitchVal.textContent = `${p}°`; });
+
+    // Data/state holders
+    let fcInside  = { type:'FeatureCollection', features: [] };
+    let fcEdge    = { type:'FeatureCollection', features: [] };
+    let fcOutside = { type:'FeatureCollection', features: [] };
+    let fcUser    = { type:'FeatureCollection', features: [] };
+
+    function setSourceData(id, data) { if (map.getSource(id)) map.getSource(id).setData(data); }
+    function refreshAllSources() { setSourceData('gridInside', fcInside); setSourceData('gridEdge', fcEdge); setSourceData('gridOutside', fcOutside); setSourceData('userPoly', fcUser); updateApproxCells(); }
+
+    const CELL_LIMIT = 50000;
+
+    function viewportStats() { const b = map.getBounds(); const bbox = [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()]; const area = turf.area(turf.bboxPolygon(bbox)); return { bbox, approxCells: Math.round(area) }; }
+    function updateApproxCells() { const { approxCells } = viewportStats(); document.getElementById('approxCells').textContent = approxCells.toLocaleString(); }
+    map.on('moveend', updateApproxCells); map.on('zoomend', updateApproxCells); map.on('rotate', updateApproxCells); map.on('pitch', updateApproxCells);
+
+    function getAllPolygons() { return Draw.getAll().features.filter(f => f.geometry.type === 'Polygon'); }
+    function getLayerPolygons(layerId) { return getAllPolygons().filter(f => (f.properties && f.properties.layer) === layerId); }
+    function getLayerUnion(layerId) { const polys = getLayerPolygons(layerId); if (!polys.length) return null; let u = polys[0]; for (let i=1;i<polys.length;i++) u = turf.union(u, polys[i]); return u; }
+
+    function publishUserPolygon() { const u = getLayerUnion(activeLayerId); fcUser.features = u ? [u] : []; refreshAllSources(); }
+
+    function buildAlignedGrid(bbox, clipPolygon=null) {
+      const bearing = map.getBearing();
+      const center = map.getCenter();
+      const pivot = turf.point([center.lng, center.lat]);
+      let workPoly = turf.bboxPolygon(bbox);
+      if (bearing !== 0) workPoly = turf.transformRotate(workPoly, -bearing, { pivot });
+      const box = turf.bbox(workPoly);
+      let grid = turf.squareGrid(box, 0.001, { units: 'kilometers' });
+      if (clipPolygon) {
+        let mask = clipPolygon;
+        if (bearing !== 0) mask = turf.transformRotate(mask, -bearing, { pivot });
+        grid.features = grid.features.filter(f => turf.booleanIntersects(f, mask));
+      }
+      if (bearing !== 0) grid.features = grid.features.map(f => turf.transformRotate(f, bearing, { pivot }));
+      grid.features.forEach((f, i) => f.properties.gid = i);
+      return grid.features;
+    }
+
+    function colorizeAndPublishGrid(features, userPoly) {
+      fcInside.features = []; fcEdge.features = []; fcOutside.features = [];
+      if (!features.length) { refreshAllSources(); document.getElementById('insideCount').textContent = '0'; return; }
+      if (!userPoly) { fcOutside.features = features; refreshAllSources(); document.getElementById('insideCount').textContent = '0'; return; }
+      let inside = 0;
+      for (const f of features) {
+        if (turf.booleanWithin(f, userPoly)) { inside++; fcInside.features.push(f); }
+        else if (turf.booleanOverlap(f, userPoly) || turf.booleanCrosses(f, userPoly) || turf.booleanIntersects(f, userPoly)) { fcEdge.features.push(f); }
+        else { fcOutside.features.push(f); }
+      }
+      document.getElementById('insideCount').textContent = inside.toLocaleString();
+      refreshAllSources();
+    }
+
+    document.getElementById('btnGridView').addEventListener('click', () => {
+      const { bbox, approxCells } = viewportStats();
+      if (approxCells > CELL_LIMIT) { alert(`Viewport too large for 1 m grid (~${approxCells.toLocaleString()} cells).`); return; }
+      try { const feats = buildAlignedGrid(bbox); const u = getLayerUnion(activeLayerId); colorizeAndPublishGrid(feats, u); } catch (e) { alert(e.message); }
+    });
+
+    document.getElementById('btnGridPoly').addEventListener('click', () => {
+      const u = getLayerUnion(activeLayerId);
+      if (!u) { alert(`Draw a polygon in ${activeLayerId} first.`); return; }
+      const bbox = turf.bbox(u);
+      try { const feats = buildAlignedGrid(bbox, u); if (feats.length > CELL_LIMIT) { alert(`Too many cells to render (${feats.length.toLocaleString()}).`); return; } colorizeAndPublishGrid(feats, u); } catch (e) { alert(e.message); }
+    });
+
+    document.getElementById('btnFastCount').addEventListener('click', () => {
+      const u = getLayerUnion(activeLayerId);
+      if (!u) { alert(`Draw a polygon in ${activeLayerId} first.`); return; }
+      const bbox = turf.bbox(u);
+      const feats = buildAlignedGrid(bbox, u);
+      let idx = 0, inside = 0;
+      function tick() {
+        const end = Math.min(idx + 5000, feats.length);
+        for (; idx < end; idx++) if (turf.booleanWithin(feats[idx], u)) inside++;
+        if (idx < feats.length) setTimeout(tick, 0);
+        else { document.getElementById('insideCount').textContent = inside.toLocaleString(); alert(`Fast Count finished.\nFully inside 1 m cells: ${inside.toLocaleString()}`); }
+      }
+      tick();
+    });
+
+    document.getElementById('btnClearGrid').addEventListener('click', () => { fcInside.features = []; fcEdge.features = []; fcOutside.features = []; refreshAllSources(); document.getElementById('insideCount').textContent = '0'; updateApproxCells(); });
+    document.getElementById('btnClearShapes').addEventListener('click', () => { Draw.deleteAll(); publishUserPolygon(); });
+    document.getElementById('btnSnapshot').addEventListener('click', () => {
+      try { const dataURL = map.getCanvas().toDataURL('image/png'); const link = document.createElement('a'); link.href = dataURL; link.download = `map-snapshot-${Date.now()}.png`; link.click(); } catch { alert('Snapshot failed.'); }
+    });
+
+    // Reuse the ONE basemapSel we already declared above
+    basemapSel.addEventListener('change', () => {
+      const src = basemapSel.value;
+      const center = map.getCenter(), zoom = map.getZoom(), bearing = map.getBearing(), pitch = map.getPitch();
+      map.setStyle(styleForSource(src));
+      map.once('styledata', () => { map.jumpTo({ center, zoom, bearing, pitch }); refreshAllSources(); refreshMeasureSources(); });
+    });
+
+    // Measure tool (two-click, no popups)
+    let measuring = false;
+    let startLngLat = null;
+    const btnMeasure = document.getElementById('btnMeasure');
+    const btnClearMeasure = document.getElementById('btnClearMeasure');
+    const measureValEl = document.getElementById('measureVal');
+
+    function refreshMeasureSources(lineCoords = [], pointCoords = []) {
+      const lineFC = lineCoords.length ? [{ type:'Feature', geometry:{ type:'LineString', coordinates: lineCoords }, properties:{} }] : [];
+      const ptFC = pointCoords.length ? pointCoords.map(c => ({ type:'Feature', geometry:{ type:'Point', coordinates: c }, properties:{} })) : [];
+      const lineData = { type:'FeatureCollection', features: lineFC };
+      const ptsData  = { type:'FeatureCollection', features: ptFC };
+      if (map.getSource('measureLine')) map.getSource('measureLine').setData(lineData);
+      if (map.getSource('measurePts'))  map.getSource('measurePts').setData(ptsData);
+    }
+
+    function formatMeters(m) { if (m < 1000) return `${m.toFixed(2)} m`; const km = m / 1000; return `${km.toFixed(3)} km`; }
+
+    function clearMeasure() { startLngLat = null; measuring = false; map.getCanvas().style.cursor = ''; refreshMeasureSources([], []); measureValEl.textContent = '0 m'; Draw.changeMode('simple_select'); }
+
+    btnClearMeasure.onclick = clearMeasure;
+    btnMeasure.onclick = () => { clearMeasure(); measuring = true; map.getCanvas().style.cursor = 'crosshair'; Draw.changeMode('simple_select'); };
+
+    map.on('click', (e) => {
+      if (!measuring) return;
+      const lngLat = [e.lngLat.lng, e.lngLat.lat];
+      if (!startLngLat) { startLngLat = lngLat; refreshMeasureSources([], [startLngLat]); }
+      else {
+        const endLngLat = lngLat;
+        const distKm = turf.distance(turf.point(startLngLat), turf.point(endLngLat), { units:'kilometers' });
+        const distM = distKm * 1000;
+        measureValEl.textContent = formatMeters(distM);
+        refreshMeasureSources([startLngLat, endLngLat], [startLngLat, endLngLat]);
+        measuring = false; map.getCanvas().style.cursor = '';
+      }
+    });
+
+    map.on('mousemove', (e) => {
+      if (!measuring || !startLngLat) return;
+      const hover = [e.lngLat.lng, e.lngLat.lat];
+      const distKm = turf.distance(turf.point(startLngLat), turf.point(hover), { units:'kilometers' });
+      const distM = distKm * 1000;
+      measureValEl.textContent = formatMeters(distM);
+      refreshMeasureSources([startLngLat, hover], [startLngLat, hover]);
+    });
+
+    // Layer UI
+    const layerSelect = document.getElementById('layerSelect');
+    const btnAddLayer = document.getElementById('btnAddLayer');
+    const btnDeleteLayer = document.getElementById('btnDeleteLayer');
+
+    layerSelect.addEventListener('change', () => { activeLayerId = layerSelect.value; publishUserPolygon(); });
+    btnAddLayer.addEventListener('click', () => {
+      const idx = layers.length + 1; const id = `Layer ${idx}`;
+      layers.push({ id, color: nextLayerColor(idx-1) });
+      populateLayerUI(); activeLayerId = id; layerSelect.value = id;
+      rebuildDrawStylesKeepingFeatures(); publishUserPolygon();
+    });
+    btnDeleteLayer.addEventListener('click', () => {
+      if (layers.length === 1) { alert('At least one layer is required.'); return; }
+      const id = layerSelect.value;
+      getLayerPolygons(id).forEach(f => Draw.delete(f.id));
+      layers = layers.filter(L => L.id !== id);
+      activeLayerId = layers[0].id; populateLayerUI();
+      rebuildDrawStylesKeepingFeatures(); publishUserPolygon();
+    });
+
+    // Init UI & counters
+    populateLayerUI();
+    map.on('load', () => { updateApproxCells(); publishUserPolygon(); });
+  </script>
+</body>
+</html>
